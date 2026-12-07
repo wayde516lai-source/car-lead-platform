@@ -79,24 +79,31 @@ class DistributionMixin:
   仍排除过期线索、非ACTIVE及已移除需求；不复制车型和城市匹配规则。
   """
   demands=[dict(row) for row in c.execute("SELECT * FROM demands WHERE org_id=? AND status='ACTIVE' AND COALESCE(sync_state,'')!='REMOVED'",(a['org_id'],))]
+  from vehicle_matching import DemandCandidateIndex
   context={}
+  candidates=DemandCandidateIndex(c,a['org_id'],demands,context)
   for lead in self._lead_rows(c,a):
-   if any(self._basic_match_block(c,a,lead,demand,match_context=context) is None for demand in demands):yield lead
+   if any(self._basic_match_block(c,a,lead,demand,match_context=context) is None for demand in candidates.for_lead(lead)):yield lead
 
  def _matchable_lead_rows(self,c,a,buyer_ids=None):
   from domain import now
-  demands=[dict(d) for d in c.execute("SELECT * FROM demands WHERE org_id=? AND status='ACTIVE'",(a['org_id'],))]
+  from vehicle_matching import DemandCandidateIndex
+  demands=[dict(d) for d in c.execute("""SELECT d.* FROM demands d JOIN routes route
+      ON route.org_id=d.org_id AND route.id=d.route_id
+      WHERE d.org_id=? AND d.status='ACTIVE' AND route.enabled=1""",(a['org_id'],))]
   buyer_ids=[id for id in (buyer_ids or []) if id]
   if buyer_ids:
    partners={p['id']:dict(p) for p in c.execute("SELECT * FROM partners WHERE org_id=? AND role IN ('MEDIA','AGENCY') AND enabled=1",(a['org_id'],))}
    selections=[(value.split('|',1)+[''])[:2] if '|' in value else [value,''] for value in buyer_ids]
    demands=[d for d in demands if any(id in partners and (d['buyer_id']==id) and (not project or d['sale_project']==project or (d['sale_project']=='UNKNOWN' and partners[id]['cooperation_project']==project)) for id,project in selections)]
-  at=now();match_context={}
+  at=now();match_context={'as_of':at}
+  if not c.execute('SELECT dispatch_enabled FROM settings WHERE org_id=?',(a['org_id'],)).fetchone()[0]:return
+  candidates=DemandCandidateIndex(c,a['org_id'],demands,match_context)
   for row in self._lead_rows(c,a):
    lead=self._effective_lead(row,at)
    if lead['status']!='READY':continue
    # Only leads that can currently reach at least one active demand enter this pool.
-   if not any(self._block(c,a,lead,d,project=d['sale_project'] if d['sale_project']!='UNKNOWN' else 'MEMBER',match_context=match_context) is None for d in demands):continue
+   if not any(self._block(c,a,lead,d,project=d['sale_project'] if d['sale_project']!='UNKNOWN' else 'MEMBER',match_context=match_context) is None for d in candidates.for_lead(lead)):continue
    yield lead
 
  def matching_demand_options(self,a):
