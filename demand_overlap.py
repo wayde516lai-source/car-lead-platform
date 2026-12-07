@@ -2,6 +2,7 @@
 import heapq
 import json
 import math
+from itertools import islice
 
 from demand_statistics import demand_has_ended
 from project_availability import demand_project_condition
@@ -56,12 +57,15 @@ def analyze(platform, actor, query='', project='', sort='quantity', page=1, page
                 if norm(model) not in ('全系', '全车型', '不限'):
                     vehicles.add((brand, model))
             prepared.append((demand, selected_project, pairs, cities, national))
+        models_by_brand = {}
+        for brand, model in vehicles:
+            models_by_brand.setdefault(norm(brand), set()).add(model)
         model_index, model_meta, city_index, detail_index, city_labels = {}, {}, {}, {}, {}
         for demand, selected_project, pairs, cities, national in prepared:
             expanded = set()
             for brand, model in pairs:
                 if norm(model) in ('全系', '全车型', '不限'):
-                    choices = {(brand, name) for owner, name in vehicles if norm(owner) == norm(brand)}
+                    choices = {(brand, name) for name in models_by_brand.get(norm(brand), ())}
                     if not choices:
                         choices = {(brand, '全系（范围待展开）')}
                     expanded.update(choices)
@@ -97,44 +101,59 @@ def analyze(platform, actor, query='', project='', sort='quantity', page=1, page
         query = query.strip().casefold()
         page = max(1, page)
 
-        def candidates():
-            # 按车型/城市的需求集合求交，不为所有组合复制明细。相同交集共用量级计算。
-            nonlocal total
-            for model_key, model_demands in model_index.items():
-                meta = model_meta[model_key]
-                for city, city_demands in city_index.items():
-                    demand_ids = frozenset(model_demands & city_demands)
-                    if not demand_ids or (overlap_only and len(demand_ids) < 2):
-                        continue
-                    brands = ' / '.join(sorted({brand for identity in demand_ids for brand in meta['brands'][identity]}))
-                    if query not in (brands + ' ' + meta['model'] + ' ' + city).casefold():
-                        continue
-                    metrics = signature_cache.get(demand_ids)
-                    if metrics is None:
-                        details = [detail_index[identity] for identity in sorted(demand_ids)]
-                        targets, remaining = {}, {}
-                        for detail in details:
-                            media = detail['media_id']
-                            targets[media] = max(targets.get(media, 0), detail['daily_quantity'])
-                            remaining[media] = max(remaining.get(media, 0), detail['remaining'])
-                        quantity = sum(targets.values())
-                        rest = sum(remaining.values())
-                        reference = max(max(remaining.values(), default=0), math.ceil(rest / max(1, settings[0])))
-                        metrics = {'media_count': len(targets), 'demand_count': len(details),
-                            'daily_quantity': quantity, 'remaining': rest, 'unique_reference': reference,
-                            'common_quantity': min(targets.values()) if len(targets) > 1 else 0,
-                            'nearest_end': min((detail['end_at'] for detail in details if detail['end_at']), default=None)}
-                        if len(signature_cache) < 4096:
-                            signature_cache[demand_ids] = metrics
-                    total += 1
-                    order = (-(metrics['media_count'] if sort == 'coverage' else metrics['daily_quantity']),
-                             -metrics['daily_quantity'], meta['model'], city, model_key)
-                    yield (order, model_key, city, brands, demand_ids, metrics)
+        # 覆盖同一批需求的城市共享交集和统计，只在取当前页时展开城市。
+        city_signatures = {}
+        for city in sorted(city_index):
+            city_signatures.setdefault(frozenset(city_index[city]), []).append(city)
 
-        # 保留当前页之前的排序候选，而不是为每个车型×城市生成完整行和明细。
-        selected = heapq.nsmallest(page * page_size, candidates(), key=lambda candidate: candidate[0])
+        def ordered_cities(priority, model_key, cities, brands, demand_ids, metrics):
+            model = model_meta[model_key]['model']
+            for city in cities:
+                yield ((*priority, model, city, model_key), model_key, city, brands, demand_ids, metrics)
+
+        runs = []
+        for model_key, model_demands in model_index.items():
+            meta = model_meta[model_key]
+            if overlap_only and len(model_demands) < 2:
+                continue
+            city_groups = {}
+            for city_demands, cities in city_signatures.items():
+                demand_ids = frozenset(model_demands & city_demands)
+                if not demand_ids or (overlap_only and len(demand_ids) < 2):
+                    continue
+                city_groups.setdefault(demand_ids, []).extend(cities)
+            for demand_ids, cities in city_groups.items():
+                brands = ' / '.join(sorted({brand for identity in demand_ids for brand in meta['brands'][identity]}))
+                label = (brands + ' ' + meta['model'] + ' ').casefold()
+                if query not in label.rstrip():
+                    cities = [city for city in cities if query in label + city.casefold()]
+                if not cities:
+                    continue
+                metrics = signature_cache.get(demand_ids)
+                if metrics is None:
+                    details = [detail_index[identity] for identity in sorted(demand_ids)]
+                    targets, remaining = {}, {}
+                    for detail in details:
+                        media = detail['media_id']
+                        targets[media] = max(targets.get(media, 0), detail['daily_quantity'])
+                        remaining[media] = max(remaining.get(media, 0), detail['remaining'])
+                    quantity = sum(targets.values())
+                    rest = sum(remaining.values())
+                    reference = max(max(remaining.values(), default=0), math.ceil(rest / max(1, settings[0])))
+                    metrics = {'media_count': len(targets), 'demand_count': len(details),
+                        'daily_quantity': quantity, 'remaining': rest, 'unique_reference': reference,
+                        'common_quantity': min(targets.values()) if len(targets) > 1 else 0,
+                        'nearest_end': min((detail['end_at'] for detail in details if detail['end_at']), default=None)}
+                    if len(signature_cache) < 4096:
+                        signature_cache[demand_ids] = metrics
+                total += len(cities)
+                priority = (-(metrics['media_count'] if sort == 'coverage' else metrics['daily_quantity']),
+                            -metrics['daily_quantity'])
+                runs.append(ordered_cities(priority, model_key, sorted(cities), brands, demand_ids, metrics))
+
+        selected = islice(heapq.merge(*runs, key=lambda candidate: candidate[0]), (page-1)*page_size, page*page_size)
         items = []
-        for _, model_key, city, brands, demand_ids, metrics in selected[(page-1)*page_size:]:
+        for _, model_key, city, brands, demand_ids, metrics in selected:
             meta = model_meta[model_key]
             items.append({**metrics, 'model_key': model_key, 'brand': brands, 'model': meta['model'], 'city': city_labels[city],
                 'range_pending': model_key.startswith('unresolved:') or '范围待展开' in city,
